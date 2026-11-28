@@ -132,7 +132,6 @@ def get_episode_list(work_url: str, work_id: str):
             elif chap_level >= 2:
                 current_minor = chap_title
                 if current_minor:
-                    # 同名の小見出しが別の大見出し配下にある場合に備え、(大見出し, 小見出し)のペアで順序保持
                     pair = (current_major, current_minor)
                     if pair not in minor_order:
                         minor_order.append(pair)
@@ -154,7 +153,6 @@ def get_episode_list(work_url: str, work_id: str):
         if episodes:
             major_order = ["本編"]
     else:
-        # 大見出し未設定のエピソードが混ざっていた場合の順序補完
         for ep in episodes:
             if not ep["major_chapter"]:
                 ep["major_chapter"] = "本編"
@@ -165,7 +163,7 @@ def get_episode_list(work_url: str, work_id: str):
 
 
 # =========================
-# ② 1話あたりの文字数取得
+# ② 1話あたりの文字数取得（HTMLルビ・傍点・空白・改行を厳密除外）
 # =========================
 def get_text_length(ep: dict, session: requests.Session) -> int:
     try:
@@ -176,17 +174,19 @@ def get_text_length(ep: dict, session: requests.Session) -> int:
         if not body:
             return 0
 
+        # HTMLのルビ振り仮名(<rt>)とルビ括弧(<rp>)をタグごと削除（親文字と傍点の親文字だけ残す）
+        for tag in body.find_all(["rt", "rp"]):
+            tag.decompose()
+
         text = body.get_text()
 
-        # ルビは読みだけ外し、親文字は残す
+        # 念のため生テキストとして残っているカクヨム記法（ルビ・傍点）も除去
         text = re.sub(r'｜([^《]+)《[^》]*》', r'\1', text)
-        text = re.sub(r'([^｜《\s ]+)《[^》]*》', r'\1', text)
-
-        # 傍点は装飾だけ外し、中の文字は残す
+        text = re.sub(r'([^｜《\s\u3000]+)《[^》]*》', r'\1', text)
         text = re.sub(r'《《([^》]*)》》', r'\1', text)
 
-        # 改行・空白削除
-        text = re.sub(r'[\n\r\t  ]', '', text)
+        # すべての空白文字（改行・タブ・半角スペース・全角スペース・ゼロ幅スペース等）を削除
+        text = re.sub(r'[\s\u3000\u200b\ufeff]', '', text)
 
         return len(text)
     except Exception:
