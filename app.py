@@ -24,7 +24,6 @@ def extract_work_id(url: str) -> str:
     m = re.search(r'kakuyomu\.jp/works/(\d+)', url.strip())
     if m:
         return m.group(1)
-    # 数字のみ入力された場合にも対応
     if url.strip().isdigit():
         return url.strip()
     return ""
@@ -33,8 +32,9 @@ def sanitize_filename(name: str) -> str:
     """ファイル名に使えない文字を置換する"""
     return re.sub(r'[\\/:*?"<>|]', '_', name).strip()
 
+
 # =========================
-# ① エピソード＆章情報取得（Selenium不要・HTML＆JSON解析）
+# ① エピソード＆大見出し・小見出し取得（JSON解析）
 # =========================
 def get_episode_list(work_url: str, work_id: str):
     session = requests.Session()
@@ -85,21 +85,18 @@ def get_episode_list(work_url: str, work_id: str):
                 "title": title,
                 "url": f"https://kakuyomu.jp/works/{work_id}/episodes/{eid}",
                 "published": published,
-                "chapter": "本編"
+                "major_chapter": "",  # 大見出し
+                "minor_chapter": ""   # 小見出し
             }
             episodes.append(ep_obj)
             ep_map[str(eid)] = ep_obj
 
-    # 公開日時順（連載順）にソートして連番付与
     episodes.sort(key=lambda x: x["published"])
     for idx, ep in enumerate(episodes, start=1):
         ep["no"] = idx
 
-    chapter_order = []
-
-    # --- 方法A: Apollo State内の TableOfContentsChapter から章と配下エピソードを紐付け ---
+    # --- TableOfContentsChapter を取得 ---
     toc_chapters = []
-    # Workデータの tableOfContents 配列から章参照順を取得
     toc_refs = work_data.get("tableOfContents", [])
     if isinstance(toc_refs, list):
         for ref in toc_refs:
@@ -108,61 +105,63 @@ def get_episode_list(work_url: str, work_id: str):
                 if toc_key in apollo:
                     toc_chapters.append(apollo[toc_key])
 
-    # tableOfContents が取れなかった場合は apollo 全体から TableOfContentsChapter を探す
     if not toc_chapters:
         for key, val in apollo.items():
             if key.startswith("TableOfContentsChapter:"):
                 toc_chapters.append(val)
 
+    # --- 大見出し(level 1)・小見出し(level 2)を階層追跡しながら割り当て ---
+    current_major = ""
+    current_minor = ""
+    major_order = []
+    minor_order = []
     assigned_count = 0
+
     for toc_obj in toc_chapters:
-        chap_title = ""
         chap_ref = toc_obj.get("chapter")
         if isinstance(chap_ref, dict) and "__ref" in chap_ref:
             chap_data = apollo.get(chap_ref["__ref"], {})
             chap_title = chap_data.get("title", "").strip()
+            chap_level = chap_data.get("level", 1)  # 1: 大見出し, 2: 小見出し
 
-        # 配下のエピソード一覧（episodeUnions または episodes）
+            if chap_level == 1:
+                current_major = chap_title
+                current_minor = ""  # 新しい大見出しに入ったら小見出しはリセット
+                if current_major and current_major not in major_order:
+                    major_order.append(current_major)
+            elif chap_level >= 2:
+                current_minor = chap_title
+                if current_minor:
+                    # 同名の小見出しが別の大見出し配下にある場合に備え、(大見出し, 小見出し)のペアで順序保持
+                    pair = (current_major, current_minor)
+                    if pair not in minor_order:
+                        minor_order.append(pair)
+
+        # 配下のエピソードに現在の「大見出し」「小見出し」を付与
         ep_refs = toc_obj.get("episodeUnions") or toc_obj.get("episodes") or []
-        valid_ep_ids = []
         for ep_ref in ep_refs:
             if isinstance(ep_ref, dict) and "__ref" in ep_ref:
-                # "Episode:12345" -> "12345"
                 eid = ep_ref["__ref"].split(":")[-1]
                 if eid in ep_map:
-                    valid_ep_ids.append(eid)
+                    ep_map[eid]["major_chapter"] = current_major if current_major else "本編"
+                    ep_map[eid]["minor_chapter"] = current_minor
+                    assigned_count += 1
 
-        if valid_ep_ids:
-            label = f"{chap_title}（{len(valid_ep_ids)}話）" if chap_title else f"章なし（{len(valid_ep_ids)}話）"
-            chapter_order.append(label)
-            for eid in valid_ep_ids:
-                ep_map[eid]["chapter"] = label
-                assigned_count += 1
-
-    # --- 方法B: JSONの参照で紐付かなかった場合、HTMLの章見出し（アコーディオン）から話数割り当て ---
+    # 万が一章構造が一切取れなかった場合のフォールバック
     if assigned_count == 0:
-        triggers = soup.select('[class*="WorkTocAccordion_trigger"]')
-        chapter_titles = []
-        for t in triggers:
-            txt = t.get_text(" ", strip=True).replace("\u3000", " ").strip()
-            if "話" in txt:
-                chapter_titles.append(txt)
+        for ep in episodes:
+            ep["major_chapter"] = "本編"
+        if episodes:
+            major_order = ["本編"]
+    else:
+        # 大見出し未設定のエピソードが混ざっていた場合の順序補完
+        for ep in episodes:
+            if not ep["major_chapter"]:
+                ep["major_chapter"] = "本編"
+            if ep["major_chapter"] not in major_order:
+                major_order.append(ep["major_chapter"])
 
-        if chapter_titles:
-            chapter_order = chapter_titles.copy()
-            index = 0
-            for c_title in chapter_titles:
-                m = re.search(r'(\d+)\s*話', c_title)
-                count = int(m.group(1)) if m else 0
-                for _ in range(count):
-                    if index >= len(episodes):
-                        break
-                    episodes[index]["chapter"] = c_title
-                    index += 1
-        elif episodes:
-            chapter_order = ["本編"]
-
-    return episodes, chapter_order, work_title, work_author
+    return episodes, major_order, minor_order, work_title, work_author
 
 
 # =========================
@@ -195,23 +194,42 @@ def get_text_length(ep: dict, session: requests.Session) -> int:
 
 
 # =========================
-# ③ 章平均・全体平均の計算
+# ③ 大見出し・小見出し別の平均文字数計算
 # =========================
-def calc_chapter_averages(results: list, chapter_order: list) -> list:
-    chapter_data = defaultdict(list)
+def calc_major_averages(results: list, major_order: list) -> list:
+    data = defaultdict(list)
     for r in results:
-        chapter = r.get("chapter", "不明")
-        chapter_data[chapter].append(r["length"])
+        data[r["major_chapter"]].append(r["length"])
 
     averages = []
-    for chapter in chapter_order:
-        lengths = chapter_data.get(chapter, [])
+    for major in major_order:
+        lengths = data.get(major, [])
         if not lengths:
             continue
-        avg = int(sum(lengths) / len(lengths))
         averages.append({
-            "章": chapter,
-            "平均文字数": avg,
+            "大見出し": major,
+            "平均文字数": int(sum(lengths) / len(lengths)),
+            "話数": len(lengths),
+            "合計文字数": sum(lengths)
+        })
+    return averages
+
+
+def calc_minor_averages(results: list, minor_order: list) -> list:
+    data = defaultdict(list)
+    for r in results:
+        if r["minor_chapter"]:
+            data[(r["major_chapter"], r["minor_chapter"])].append(r["length"])
+
+    averages = []
+    for major, minor in minor_order:
+        lengths = data.get((major, minor), [])
+        if not lengths:
+            continue
+        averages.append({
+            "大見出し": major,
+            "小見出し": minor,
+            "平均文字数": int(sum(lengths) / len(lengths)),
             "話数": len(lengths),
             "合計文字数": sum(lengths)
         })
@@ -226,20 +244,22 @@ def calc_total_average(results: list) -> int:
 # =========================
 # ④ CSVデータ生成（メモリ上）
 # =========================
-def generate_csv_bytes(results: list, chapter_order: list) -> bytes:
-    averages = calc_chapter_averages(results, chapter_order)
+def generate_csv_bytes(results: list, major_order: list, minor_order: list) -> bytes:
+    major_avgs = calc_major_averages(results, major_order)
+    minor_avgs = calc_minor_averages(results, minor_order)
     total_avg = calc_total_average(results)
 
     output = io.StringIO()
     writer = csv.writer(output)
 
     # ランキング（短い順）
-    writer.writerow(["No", "順位", "章", "タイトル", "文字数", "URL"])
+    writer.writerow(["No", "順位", "大見出し", "小見出し", "タイトル", "文字数", "URL"])
     for i, r in enumerate(results, start=1):
         writer.writerow([
             r.get("no", ""),
             i,
-            r.get("chapter", ""),
+            r.get("major_chapter", ""),
+            r.get("minor_chapter", ""),
             r["title"],
             r["length"],
             r["url"]
@@ -247,17 +267,25 @@ def generate_csv_bytes(results: list, chapter_order: list) -> bytes:
 
     writer.writerow([])
 
-    # 章平均
-    writer.writerow(["章ごとの平均文字数"])
-    for item in averages:
-        writer.writerow([item["章"], f"{item['平均文字数']}文字", f"{item['話数']}話"])
+    # 大見出しごとの平均
+    writer.writerow(["大見出しごとの平均文字数"])
+    writer.writerow(["大見出し", "平均文字数", "話数", "合計文字数"])
+    for item in major_avgs:
+        writer.writerow([item["大見出し"], f"{item['平均文字数']}文字", f"{item['話数']}話", f"{item['合計文字数']}文字"])
+
+    # 小見出しが存在する場合のみ小見出しごとの平均も出力
+    if minor_avgs:
+        writer.writerow([])
+        writer.writerow(["小見出しごとの平均文字数"])
+        writer.writerow(["大見出し", "小見出し", "平均文字数", "話数", "合計文字数"])
+        for item in minor_avgs:
+            writer.writerow([item["大見出し"], item["小見出し"], f"{item['平均文字数']}文字", f"{item['話数']}話", f"{item['合計文字数']}文字"])
 
     writer.writerow([])
 
     # 全体平均
     writer.writerow(["全体平均", f"{total_avg}文字"])
 
-    # Excelで文字化けしないよう BOM付きUTF-8 でエンコード
     return output.getvalue().encode("utf-8-sig")
 
 
@@ -265,7 +293,7 @@ def generate_csv_bytes(results: list, chapter_order: list) -> bytes:
 # ⑤ Web UI（Streamlit）
 # =========================
 st.title("📊 カクヨム作品 文字数集計・分析ツール")
-st.markdown("カクヨムの作品トップページURLを入力すると、全話の文字数・ランキング・章ごとの平均文字数を集計し、CSVでダウンロードできます。")
+st.markdown("カクヨムの作品トップページURLを入力すると、全話の文字数・ランキング・大見出し／小見出しごとの平均文字数を集計し、CSVでダウンロードできます。")
 
 with st.form("url_form"):
     url_input = st.text_input(
@@ -285,7 +313,7 @@ if submitted:
 
     try:
         with st.spinner("目次・章情報を取得中..."):
-            episodes, chapter_order, work_title, work_author = get_episode_list(clean_url, work_id)
+            episodes, major_order, minor_order, work_title, work_author = get_episode_list(clean_url, work_id)
 
         if not episodes:
             st.warning("公開されているエピソードが見つかりませんでした。")
@@ -294,7 +322,6 @@ if submitted:
         st.subheader(f"📖 {work_title}（作者: {work_author}）")
         st.caption(f"全 {len(episodes)} 話の文字数を取得しています...")
 
-        # 進捗バー表示
         progress_bar = st.progress(0)
         status_text = st.empty()
 
@@ -302,7 +329,6 @@ if submitted:
         session = requests.Session()
         session.headers.update(HEADERS)
 
-        # サーバー負荷に配慮しつつ並列取得（max_workers=5）
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = {executor.submit(get_text_length, ep, session): ep for ep in episodes}
 
@@ -317,14 +343,14 @@ if submitted:
         status_text.empty()
         progress_bar.empty()
 
-        # 短い順にソート（元コード準拠）
         results_short = sorted(results, key=lambda x: x["length"])
         results_long = sorted(results, key=lambda x: x["length"], reverse=True)
         results_seq = sorted(results, key=lambda x: x["no"])
 
         total_chars = sum(r["length"] for r in results)
         total_avg = calc_total_average(results)
-        chapter_avgs = calc_chapter_averages(results_short, chapter_order)
+        major_avgs = calc_major_averages(results_short, major_order)
+        minor_avgs = calc_minor_averages(results_short, minor_order)
 
         # サマリー指標
         col1, col2, col3 = st.columns(3)
@@ -335,7 +361,7 @@ if submitted:
         st.divider()
 
         # CSVダウンロードボタン
-        csv_bytes = generate_csv_bytes(results_short, chapter_order)
+        csv_bytes = generate_csv_bytes(results_short, major_order, minor_order)
         base_title = work_title or "作品"
         base_author = work_author or "作者"
         filename = sanitize_filename(f"{base_title}【{base_author}】.csv")
@@ -357,28 +383,56 @@ if submitted:
         ])
 
         with tab1:
-            if chapter_avgs:
-                st.dataframe(chapter_avgs, use_container_width=True, hide_index=True)
+            st.markdown("#### 大見出しごとの平均文字数")
+            if major_avgs:
+                st.dataframe(major_avgs, use_container_width=True, hide_index=True)
             else:
-                st.info("章情報はありません。")
+                st.info("大見出し情報はありません。")
+
+            if minor_avgs:
+                st.markdown("#### 小見出しごとの平均文字数")
+                st.dataframe(minor_avgs, use_container_width=True, hide_index=True)
 
         with tab2:
             long_table = [
-                {"順位": i, "No": r["no"], "章": r["chapter"], "タイトル": r["title"], "文字数": r["length"], "URL": r["url"]}
+                {
+                    "順位": i,
+                    "No": r["no"],
+                    "大見出し": r["major_chapter"],
+                    "小見出し": r["minor_chapter"],
+                    "タイトル": r["title"],
+                    "文字数": r["length"],
+                    "URL": r["url"]
+                }
                 for i, r in enumerate(results_long, start=1)
             ]
             st.dataframe(long_table, use_container_width=True, hide_index=True)
 
         with tab3:
             short_table = [
-                {"順位": i, "No": r["no"], "章": r["chapter"], "タイトル": r["title"], "文字数": r["length"], "URL": r["url"]}
+                {
+                    "順位": i,
+                    "No": r["no"],
+                    "大見出し": r["major_chapter"],
+                    "小見出し": r["minor_chapter"],
+                    "タイトル": r["title"],
+                    "文字数": r["length"],
+                    "URL": r["url"]
+                }
                 for i, r in enumerate(results_short, start=1)
             ]
             st.dataframe(short_table, use_container_width=True, hide_index=True)
 
         with tab4:
             seq_table = [
-                {"No": r["no"], "章": r["chapter"], "タイトル": r["title"], "文字数": r["length"], "URL": r["url"]}
+                {
+                    "No": r["no"],
+                    "大見出し": r["major_chapter"],
+                    "小見出し": r["minor_chapter"],
+                    "タイトル": r["title"],
+                    "文字数": r["length"],
+                    "URL": r["url"]
+                }
                 for r in results_seq
             ]
             st.dataframe(seq_table, use_container_width=True, hide_index=True)
