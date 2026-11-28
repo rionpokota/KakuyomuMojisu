@@ -34,7 +34,7 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', '_', name).strip()
 
 # =========================
-# ① エピソード＆章情報取得（Selenium不要・JSON解析）
+# ① エピソード＆章情報取得（Selenium不要・HTML＆JSON解析）
 # =========================
 def get_episode_list(work_url: str, work_id: str):
     session = requests.Session()
@@ -64,83 +64,102 @@ def get_episode_list(work_url: str, work_id: str):
             author_data = apollo.get(author_ref["__ref"], {})
             work_author = author_data.get("activityName", "") or author_data.get("name", "")
 
-    # JSONで取得できなかった場合のフォールバック
     if not work_title:
         og_title = soup.select_one('meta[property="og:title"]')
         if og_title:
             work_title = og_title.get("content", "").split(" - ")[0]
 
+    # --- 全エピソードをJSONから取得し、時系列順にソート ---
     episodes = []
+    ep_map = {}
+
+    for key, val in apollo.items():
+        if key.startswith("Episode:"):
+            eid = val.get("id")
+            title = val.get("title", "")
+            published = val.get("publishedAt", "")
+            if not eid or not title:
+                continue
+            ep_obj = {
+                "id": str(eid),
+                "title": title,
+                "url": f"https://kakuyomu.jp/works/{work_id}/episodes/{eid}",
+                "published": published,
+                "chapter": "本編"
+            }
+            episodes.append(ep_obj)
+            ep_map[str(eid)] = ep_obj
+
+    # 公開日時順（連載順）にソートして連番付与
+    episodes.sort(key=lambda x: x["published"])
+    for idx, ep in enumerate(episodes, start=1):
+        ep["no"] = idx
+
     chapter_order = []
 
-    # --- 目次構造（tableOfContents）から章順とエピソード順を正確に取得 ---
+    # --- 方法A: Apollo State内の TableOfContentsChapter から章と配下エピソードを紐付け ---
+    toc_chapters = []
+    # Workデータの tableOfContents 配列から章参照順を取得
     toc_refs = work_data.get("tableOfContents", [])
-    if toc_refs:
-        ep_no = 1
-        for toc_ref in toc_refs:
-            toc_key = toc_ref.get("__ref") if isinstance(toc_ref, dict) else None
-            if not toc_key or toc_key not in apollo:
-                continue
+    if isinstance(toc_refs, list):
+        for ref in toc_refs:
+            if isinstance(ref, dict) and "__ref" in ref:
+                toc_key = ref["__ref"]
+                if toc_key in apollo:
+                    toc_chapters.append(apollo[toc_key])
 
-            toc_obj = apollo[toc_key]
-            chapter_title = ""
-
-            # 章オブジェクトの参照を確認
-            chap_ref = toc_obj.get("chapter")
-            if isinstance(chap_ref, dict) and "__ref" in chap_ref:
-                chap_obj = apollo.get(chap_ref["__ref"], {})
-                chapter_title = chap_obj.get("title", "").strip()
-
-            # 章配下のエピソード一覧を取得
-            ep_refs = toc_obj.get("episodeUnions", [])
-            ep_count = len(ep_refs)
-
-            if chapter_title:
-                chapter_label = f"{chapter_title}（{ep_count}話）"
-            else:
-                chapter_label = f"章なし（{ep_count}話）" if len(toc_refs) > 1 else "本編"
-
-            if ep_count > 0:
-                chapter_order.append(chapter_label)
-
-            for ep_ref in ep_refs:
-                ep_key = ep_ref.get("__ref") if isinstance(ep_ref, dict) else None
-                if not ep_key or ep_key not in apollo:
-                    continue
-
-                val = apollo[ep_key]
-                eid = val.get("id")
-                title = val.get("title", "")
-                if not eid or not title:
-                    continue
-
-                episodes.append({
-                    "no": ep_no,
-                    "chapter": chapter_label,
-                    "title": title,
-                    "url": f"https://kakuyomu.jp/works/{work_id}/episodes/{eid}",
-                    "published": val.get("publishedAt", "")
-                })
-                ep_no += 1
-
-    # 万が一 tableOfContents が空だった場合のフォールバック（従来ロジック）
-    if not episodes:
+    # tableOfContents が取れなかった場合は apollo 全体から TableOfContentsChapter を探す
+    if not toc_chapters:
         for key, val in apollo.items():
-            if key.startswith("Episode:"):
-                eid = val.get("id")
-                title = val.get("title", "")
-                published = val.get("publishedAt", "")
-                if eid and title:
-                    episodes.append({
-                        "title": title,
-                        "url": f"https://kakuyomu.jp/works/{work_id}/episodes/{eid}",
-                        "published": published,
-                        "chapter": "本編"
-                    })
-        episodes.sort(key=lambda x: x["published"])
-        for idx, ep in enumerate(episodes, start=1):
-            ep["no"] = idx
-        if episodes:
+            if key.startswith("TableOfContentsChapter:"):
+                toc_chapters.append(val)
+
+    assigned_count = 0
+    for toc_obj in toc_chapters:
+        chap_title = ""
+        chap_ref = toc_obj.get("chapter")
+        if isinstance(chap_ref, dict) and "__ref" in chap_ref:
+            chap_data = apollo.get(chap_ref["__ref"], {})
+            chap_title = chap_data.get("title", "").strip()
+
+        # 配下のエピソード一覧（episodeUnions または episodes）
+        ep_refs = toc_obj.get("episodeUnions") or toc_obj.get("episodes") or []
+        valid_ep_ids = []
+        for ep_ref in ep_refs:
+            if isinstance(ep_ref, dict) and "__ref" in ep_ref:
+                # "Episode:12345" -> "12345"
+                eid = ep_ref["__ref"].split(":")[-1]
+                if eid in ep_map:
+                    valid_ep_ids.append(eid)
+
+        if valid_ep_ids:
+            label = f"{chap_title}（{len(valid_ep_ids)}話）" if chap_title else f"章なし（{len(valid_ep_ids)}話）"
+            chapter_order.append(label)
+            for eid in valid_ep_ids:
+                ep_map[eid]["chapter"] = label
+                assigned_count += 1
+
+    # --- 方法B: JSONの参照で紐付かなかった場合、HTMLの章見出し（アコーディオン）から話数割り当て ---
+    if assigned_count == 0:
+        triggers = soup.select('[class*="WorkTocAccordion_trigger"]')
+        chapter_titles = []
+        for t in triggers:
+            txt = t.get_text(" ", strip=True).replace("\u3000", " ").strip()
+            if "話" in txt:
+                chapter_titles.append(txt)
+
+        if chapter_titles:
+            chapter_order = chapter_titles.copy()
+            index = 0
+            for c_title in chapter_titles:
+                m = re.search(r'(\d+)\s*話', c_title)
+                count = int(m.group(1)) if m else 0
+                for _ in range(count):
+                    if index >= len(episodes):
+                        break
+                    episodes[index]["chapter"] = c_title
+                    index += 1
+        elif episodes:
             chapter_order = ["本編"]
 
     return episodes, chapter_order, work_title, work_author
